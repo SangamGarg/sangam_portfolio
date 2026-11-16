@@ -4,12 +4,11 @@ plugins {
 }
 
 android {
-    compileSdkVersion 35
-    buildToolsVersion "30.0.3"
+    compileSdk 36
 
     defaultConfig {
         minSdkVersion 21
-        targetSdkVersion 35
+        targetSdk 36
 
         consumerProguardFiles "consumer-rules.pro"
     }
