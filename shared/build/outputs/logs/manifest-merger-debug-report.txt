@@ -1,0 +1,14 @@
+-- Merging decision tree log ---
+manifest
+ADDED from F:\SANGAM PORTFOLIO\SangamPortfolio\shared\src\androidMain\AndroidManifest.xml:1:1-13
+INJECTED from F:\SANGAM PORTFOLIO\SangamPortfolio\shared\src\androidMain\AndroidManifest.xml:1:1-13
+	package
+		INJECTED from F:\SANGAM PORTFOLIO\SangamPortfolio\shared\src\androidMain\AndroidManifest.xml
+uses-sdk
+INJECTED from F:\SANGAM PORTFOLIO\SangamPortfolio\shared\src\androidMain\AndroidManifest.xml reason: use-sdk injection requested
+INJECTED from F:\SANGAM PORTFOLIO\SangamPortfolio\shared\src\androidMain\AndroidManifest.xml
+INJECTED from F:\SANGAM PORTFOLIO\SangamPortfolio\shared\src\androidMain\AndroidManifest.xml
+	android:targetSdkVersion
+		INJECTED from F:\SANGAM PORTFOLIO\SangamPortfolio\shared\src\androidMain\AndroidManifest.xml
+	android:minSdkVersion
+		INJECTED from F:\SANGAM PORTFOLIO\SangamPortfolio\shared\src\androidMain\AndroidManifest.xml

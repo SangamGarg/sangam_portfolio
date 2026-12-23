@@ -29,6 +29,7 @@ import android.graphics.PointF
 import android.opengl.GLSurfaceView
 import android.util.AttributeSet
 import android.util.Size
+import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
 import android.view.View.OnTouchListener
@@ -67,7 +68,9 @@ constructor(
     // Can we curl last page
     private var canCurlLastPage = false
 
-    private var animate = false
+    @Volatile private var animate = false
+    @Volatile private var pagesReady = false
+    @Volatile private var refreshSurface = true
     private val animationDurationTime: Long = 300
     private val animationSource = PointF()
     private var animationStartTime: Long = 0
@@ -76,7 +79,7 @@ constructor(
     private val curlDir = PointF()
     private val curlPos = PointF()
 
-    private var currentPageIndex = 0 // Current bitmap index. This is always showed as front of right page. = 0
+    @Volatile private var currentPageIndex = 0
 
     // Start position for dragging.
     private val dragStartPos = PointF()
@@ -114,6 +117,24 @@ constructor(
     private var draggingState = DraggingState(ResizingState.MIN_MARGIN, ResizingState.MAX_MARGIN)
 
     private var externalEventsHandler: CurlViewEventsHandler? = null
+    var onZoomChanged: ((Boolean) -> Unit)? = null
+
+    private var doubleTap = false
+    private val zoomDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent) = true
+
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            doubleTap = true
+            if (resizingState?.isResized == true) {
+                fitToScreen()
+            } else {
+                startResizing()
+                resizingState?.scaleFactor = ResizingState.MAX_SCALE
+                completeResizing()
+            }
+            return true
+        }
+    })
 
     init {
         setRenderer(renderer)
@@ -134,39 +155,7 @@ constructor(
 
         // If animation is done.
         if (currentTime >= animationStartTime + animationDurationTime) {
-            if (animationTargetEvent === CurlTarget.ToRight) { // Switch curled page to right.
-                val right = pageCurl
-                val curl = pageRight
-                right.setRect(renderer.getPageRect(CurlState.Right)!!)
-                right.setFlipTexture(false)
-                right.reset()
-                renderer.removeCurlMesh(curl)
-                pageCurl = curl
-                pageRight = right
-                // If we were curling left page update current index.
-                if (curlState === CurlState.Left) --currentPageIndex
-            } else if (animationTargetEvent === CurlTarget.ToLeft) { // Switch curled page to left.
-                val left = pageCurl
-                val curl = pageLeft
-                left.setRect(renderer.getPageRect(CurlState.Left)!!)
-                left.setFlipTexture(true)
-                left.reset()
-                renderer.removeCurlMesh(curl)
-                if (!renderLeftPage) {
-                    renderer.removeCurlMesh(left)
-                }
-                pageCurl = curl
-                pageLeft = left
-                // If we were curling right page update current index.
-                if (curlState === CurlState.Right) ++currentPageIndex
-            }
-
-            curlState = CurlState.None
-            animate = false
-
-            externalEventsHandler?.onPageChanged(currentPageIndex)
-
-            renderNow()
+            settleCurl()
         } else {
             // Processing an animation
             pointerPos.pos.set(animationSource)
@@ -180,13 +169,72 @@ constructor(
         }
     }
 
+    private fun settleCurl() {
+        val oldIndex = currentPageIndex
+        if (animationTargetEvent === CurlTarget.ToRight) { // Switch curled page to right.
+            val right = pageCurl
+            val curl = pageRight
+            right.setRect(renderer.getPageRect(CurlState.Right)!!)
+            right.setFlipTexture(false)
+            right.reset()
+            renderer.removeCurlMesh(curl)
+            pageCurl = curl
+            pageRight = right
+            // If we were curling left page update current index.
+            if (curlState === CurlState.Left) --currentPageIndex
+        } else if (animationTargetEvent === CurlTarget.ToLeft) { // Switch curled page to left.
+            val left = pageCurl
+            val curl = pageLeft
+            left.setRect(renderer.getPageRect(CurlState.Left)!!)
+            left.setFlipTexture(true)
+            left.reset()
+            renderer.removeCurlMesh(curl)
+            if (!renderLeftPage) {
+                renderer.removeCurlMesh(left)
+            }
+            pageCurl = curl
+            pageLeft = left
+            // If we were curling right page update current index.
+            if (curlState === CurlState.Right) ++currentPageIndex
+        }
+
+        curlState = CurlState.None
+        val settled = currentPageIndex
+        if (oldIndex != settled) {
+            pagesReady = false
+            // This callback originates on the renderer thread. Publish state on the UI thread.
+            post {
+                if (isAttachedToWindow && settled == currentPageIndex) {
+                    externalEventsHandler?.onPageChanged(settled)
+                    initPages(resetTextureManager = false, prefetchOnly = true)
+                }
+            }
+        }
+        animate = false
+        renderNow()
+    }
+
     override fun onPageSizeChanged(width: Int, height: Int) {
-        pageBitmapWidth = width
-        pageBitmapHeight = height
-        initPages(false)
+        // Surface callbacks can arrive on GL. Keep loading and gesture state on the UI thread.
+        post {
+            if (!isAttachedToWindow || this.width < 32 || this.height < 32) return@post
+            // Keep the same texture when pinching. Limit the GL power-of-two backing bitmap.
+            val scale = minOf(1.5f, 2048f / maxOf(this.width, this.height))
+            val w = (this.width * scale).toInt().coerceAtLeast(32)
+            val h = (this.height * scale).toInt().coerceAtLeast(32)
+            if (!refreshSurface && pageBitmapWidth == w && pageBitmapHeight == h) return@post
+            refreshSurface = false
+            pageBitmapWidth = w
+            pageBitmapHeight = h
+            initPages(false)
+        }
     }
 
     override fun onSurfaceCreated() {
+        refreshSurface = true
+        pagesReady = false
+        animate = false
+        curlState = CurlState.None
         // In case surface is recreated, let page meshes drop allocated texture
         // ids and ask for new ones. There's no need to set textures here as
         // onPageSizeChanged should be called later on.
@@ -245,80 +293,77 @@ constructor(
     }
 
     override fun curving(point: PointF, pressure: Float) {
+        if (curlState == CurlState.None) return
         memorizePoint(point.x, point.y, pressure)
         updateCurlPos(pointerPos)
     }
 
     override fun completeCurving(point: PointF, pressure: Float) {
-        val rightRect = renderer.getPageRect(CurlState.Right)
-        val leftRect = renderer.getPageRect(CurlState.Left)
+        if (curlState == CurlState.None) return
         memorizePoint(point.x, point.y, pressure)
+        val rect = renderer.getPageRect(CurlState.Right) ?: return
+        animateCurl(toRight = pointerPos.pos.x > rect.centerX())
+    }
 
-        // Animation source is the point from where animation starts.
-        if (curlState === CurlState.Left || curlState === CurlState.Right) {
-            // Also it's handled in a way we actually simulate touch events
-            // meaning the output is exactly the same as if user drags the
-            // page to other side. While not producing the best looking
-            // result (which is easier done by altering curl position and/or
-            // direction directly), this is done in a hope it made code a
-            // bit more readable and easier to maintain.
-            animationSource.set(pointerPos.pos)
-            animationStartTime = System.currentTimeMillis()
-
-            // Given the explanation, here we decide whether to simulate drag to left or right end.
-            if (pointerPos.pos.x > (rightRect!!.left + rightRect.right) / 2) {
-                // On right side target is always right page's right border.
-                animationTarget.set(dragStartPos)
-                animationTarget.x = renderer.getPageRect(CurlState.Right)!!.right
-                animationTargetEvent = CurlTarget.ToRight
-            } else {
-                // On left side target depends on visible pages.
-                animationTarget.set(dragStartPos)
-
-                if (curlState === CurlState.Right) {
-                    animationTarget.x = leftRect!!.left
-                } else {
-                    animationTarget.x = rightRect.left
-                }
-                animationTargetEvent = CurlTarget.ToLeft
-            }
-            animate = true
-            renderer.setDragging(draggingState.reset())
-            renderNow()
+    /** Run the same curl animation for the Compose previous and next buttons. */
+    fun turnPage(delta: Int) {
+        val count = texturesManager?.pageCount ?: return
+        if ((delta != -1 && delta != 1) || currentPageIndex + delta !in 0 until count) return
+        if (!isAttachedToWindow || !pagesReady || animate || curlState != CurlState.None) return
+        if (resizingState?.isResized == true) fitToScreen()
+        synchronized(renderer) {
+            val x = width * if (delta > 0) 0.97f else 0.03f
+            startCurving(PointF(x, height * 0.78f), 0.8f)
+            if (curlState == CurlState.None) return
+            // A small diagonal gives the fold a visible corner at the beginning of the turn.
+            pointerPos.pos.y += 0.12f
+            animateCurl(toRight = delta < 0)
         }
     }
 
-    override fun cancelCurving(point: PointF, pressure: Float) {
-        if (curlState === CurlState.None) {
-            return
-        }
-
-        memorizePoint(point.x, point.y, pressure)
+    private fun animateCurl(toRight: Boolean) {
+        val right = renderer.getPageRect(CurlState.Right) ?: return
+        animationSource.set(pointerPos.pos)
         animationTarget.set(dragStartPos)
-
-        when(curlState) {
-            CurlState.Left -> {
-                animationTarget.x = renderer.getPageRect(CurlState.Left)!!.left
-                animationTargetEvent = CurlTarget.ToLeft
-            }
-
-            CurlState.Right -> {
-                animationTarget.x = renderer.getPageRect(CurlState.Right)!!.right
-                animationTargetEvent = CurlTarget.ToRight
-            }
-
-            else -> throw UnsupportedOperationException("This value is not supported: $curlState")
+        animationStartTime = System.currentTimeMillis()
+        if (toRight) {
+            animationTarget.x = right.right
+            animationTargetEvent = CurlTarget.ToRight
+        } else {
+            animationTarget.x = if (curlState == CurlState.Right) {
+                renderer.getPageRect(CurlState.Left)!!.left
+            } else right.left
+            animationTargetEvent = CurlTarget.ToLeft
         }
-
-        animate = true
         renderer.setDragging(draggingState.reset())
+        animate = true
         renderNow()
+    }
+
+    override fun cancelCurving(point: PointF, pressure: Float) {
+        if (curlState == CurlState.None) return
+        // A second finger changes a curl into a pinch. Return both meshes before resizing.
+        animationTargetEvent = if (curlState == CurlState.Left) CurlTarget.ToLeft else CurlTarget.ToRight
+        settleCurl()
+    }
+
+    // Changing zoom moves the mesh vertices even when the decoded texture size is unchanged.
+    private fun applyMargins(margins: Margins) {
+        synchronized(renderer) {
+            renderer.setMargins(margins)
+            if (pagesReady && !animate && curlState == CurlState.None) {
+                pageRight.setRect(renderer.getPageRect(CurlState.Right)!!)
+                pageRight.reset()
+                pageLeft.setRect(renderer.getPageRect(CurlState.Left)!!)
+                pageLeft.reset()
+            }
+        }
     }
 
     override fun startResizing() {
         resizingPointsDistance = null
         viewStateCodes = if (resizingState!!.isResized) ViewStateCodes.Resized else ViewStateCodes.NotResized
-        renderer.setMargins(Margins(0f, 0f, 0f, 0f))
+        applyMargins(Margins(0f, 0f, 0f, 0f))
         renderer.setScale(resizingState!!.scaleFactor)
 
         // Place to center
@@ -330,7 +375,8 @@ constructor(
     override fun resizing(points: List<PointF>) {
         val newResizingPointsDistance = getDistance(points)
 
-        if (resizingPointsDistance == null && newResizingPointsDistance > 0f) {
+        if (newResizingPointsDistance <= 0f || screenDiagonal <= 0f) return
+        if (resizingPointsDistance == null) {
             resizingPointsDistance = newResizingPointsDistance
         } else {
             val resizingFactor = calculateResizingFactor(resizingPointsDistance!!, newResizingPointsDistance)
@@ -346,10 +392,11 @@ constructor(
         resizingPointsDistance = null
         viewStateCodes = if (resizingState!!.isResized) ViewStateCodes.Resized else ViewStateCodes.NotResized
         resizingState!!.recalculateMarginsByScaleFactor()
+        onZoomChanged?.invoke(resizingState!!.isResized)
 
         val margins = resizingState!!.margins
 
-        renderer.setMargins(margins!!) // too heavy
+        applyMargins(margins!!)
         draggingState.setCurrentMargins(margins)
         renderer.setScale(1f)
 
@@ -387,17 +434,26 @@ constructor(
     }
 
     override fun onTouch(view: View, me: MotionEvent): Boolean {
-        if (animate || texturesManager == null) {
-            return false
+        if (animate || !pagesReady || texturesManager == null) return true
+        if (me.actionMasked == MotionEvent.ACTION_DOWN) doubleTap = false
+        if (me.actionMasked == MotionEvent.ACTION_CANCEL && curlState != CurlState.None) {
+            synchronized(renderer) { cancelCurving(pointerPos.pos, me.pressure) }
         }
-
-        userActionManager.process(me, viewStateCodes)
+        zoomDetector.onTouchEvent(me)
+        if (!doubleTap) synchronized(renderer) {
+            userActionManager.process(me, viewStateCodes)
+        }
         return true
     }
 
     override fun onDetachedFromWindow() {
-        super.onDetachedFromWindow()
+        pagesReady = false
         texturesManager?.closeManager()
+        super.onDetachedFromWindow()
+    }
+
+    fun fitToScreen() {
+        if (!animate && curlState == CurlState.None) reset()
     }
 
     /**
@@ -434,6 +490,8 @@ constructor(
      * Change index of current page and switch to this page
      */
     fun setCurrentPageIndex(currentPageIndex: Int) {
+        val count = texturesManager?.pageCount ?: return
+        if (currentPageIndex !in 0 until count || animate || curlState != CurlState.None) return
         this.currentPageIndex = currentPageIndex
         initPages(true)
 
@@ -479,8 +537,9 @@ constructor(
 
         renderNow()
 
+        onZoomChanged?.invoke(false)
         resizingState = ResizingState(Margins(0f, 0f, 0f, 0f), 1f) // Original size
-        renderer.setMargins(resizingState!!.margins!!)
+        applyMargins(resizingState!!.margins!!)
         renderer.setScale(resizingState!!.scaleFactor)
         viewStateCodes = if (resizingState!!.isResized) ViewStateCodes.Resized else ViewStateCodes.NotResized
     }
@@ -690,6 +749,11 @@ constructor(
                 radius = (curlPos.x - pageLeftX.toDouble()).coerceAtMost(radius).coerceAtLeast(0.0)
                 curlPos.y -= (curlDir.y * translate / dist).toFloat()
             } else {
+                if (dist < 0.00001f) {
+                    pageCurl.reset()
+                    renderNow()
+                    return
+                }
                 val angle = Math.PI * sqrt(dist / curlLen)
                 val translate = radius * sin(angle)
                 curlPos.x += (curlDir.x * translate / dist).toFloat()
@@ -722,46 +786,35 @@ constructor(
     /**
      * Updates bitmaps for page meshes.
      */
-    private fun initPages(resetTextureManager: Boolean) {
-        if (texturesManager == null || pageBitmapWidth <= 0 || pageBitmapHeight <= 0) {
-            return
-        }
-
-        val leftIdx = currentPageIndex - 1
-        val rightIdx = currentPageIndex
-
-        val needToUpdateRightPage = rightIdx >= 0 && rightIdx < texturesManager!!.pageCount
-        val needToUpdateLeftPage = leftIdx >= 0 && leftIdx < texturesManager!!.pageCount && renderLeftPage
-
-        texturesManager?.init(
-            Size(pageBitmapWidth, pageBitmapHeight),
-            currentPageIndex,
-            reset = resetTextureManager,
-            updateTwoPagesNeeded = needToUpdateRightPage && needToUpdateLeftPage
-        ) {
-            // Remove meshes from renderer.
-            renderer.removeCurlMesh(pageLeft)
-            renderer.removeCurlMesh(pageRight)
-            renderer.removeCurlMesh(pageCurl)
-
-            if (needToUpdateRightPage) {
-                updatePage(pageRight.texturePage, rightIdx)
+    private fun initPages(resetTextureManager: Boolean, prefetchOnly: Boolean = false) {
+        val manager = texturesManager ?: return
+        if (pageBitmapWidth <= 0 || pageBitmapHeight <= 0) return
+        val right = currentPageIndex
+        if (right !in 0 until manager.pageCount) return
+        val showLeft = right > 0 && renderLeftPage
+        pagesReady = false
+        manager.init(Size(pageBitmapWidth, pageBitmapHeight), right, resetTextureManager, showLeft) {
+            if (!isAttachedToWindow || currentPageIndex != right) return@init
+            // After a curl both meshes are already in place. Only the next neighbors need loading.
+            if (!prefetchOnly) synchronized(renderer) {
+                renderer.removeCurlMesh(pageLeft)
+                renderer.removeCurlMesh(pageRight)
+                renderer.removeCurlMesh(pageCurl)
+                updatePage(pageRight.texturePage, right)
                 pageRight.setFlipTexture(false)
                 pageRight.setRect(renderer.getPageRect(CurlState.Right)!!)
                 pageRight.reset()
                 renderer.addCurlMesh(pageRight)
-            }
-
-            // It's a dirty hack, I know. But we need to draw the second page with a slight delay in this concrete case
-            if (needToUpdateLeftPage) {
-                postDelayed({
-                    updatePage(pageLeft.texturePage, leftIdx)
+                if (showLeft) {
+                    updatePage(pageLeft.texturePage, right - 1)
                     pageLeft.setFlipTexture(true)
                     pageLeft.setRect(renderer.getPageRect(CurlState.Left)!!)
                     pageLeft.reset()
                     renderer.addCurlMesh(pageLeft)
-                }, 250L)
+                }
             }
+            pagesReady = true
+            renderNow()
         }
     }
 

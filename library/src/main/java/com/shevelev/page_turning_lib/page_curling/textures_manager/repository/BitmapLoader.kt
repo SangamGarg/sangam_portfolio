@@ -27,52 +27,29 @@ package com.shevelev.page_turning_lib.page_curling.textures_manager.repository
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Size
-import com.shevelev.page_turning_lib.page_curling.ResizingState
+import java.io.IOException
 
-/**
- * Loads bitmaps by index
- * @property provider a provider of bitmaps
- */
+/** Decode one page on the texture worker. Some original sketches exceed 30 megapixels. */
 class BitmapLoader(private val provider: BitmapProvider) {
     fun loadBitmap(index: Int, viewAreaSize: Size): Bitmap {
-        provider.getBitmapStream(index).use { stream ->
-            val options = BitmapFactory.Options()
-            options.inJustDecodeBounds = true
-
-            BitmapFactory.decodeStream(stream, null, options) // Read image size only
-            val imageWidth = options.outWidth
-            val imageHeight = options.outHeight
-
+        return provider.getBitmapStream(index).use { stream ->
+            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeStream(stream, null, options)
+            val w = options.outWidth
+            val h = options.outHeight
+            if (w <= 0 || h <= 0) throw IOException("Invalid gallery image at page $index")
             stream.reset()
 
-            // Image is in-screen - decode it without scaling
-            if (imageHeight <= viewAreaSize.height || imageWidth <= viewAreaSize.width) {
-                return BitmapFactory.decodeStream(stream)
+            // The image is aspect-fitted, so either dimension can constrain the decode.
+            var sample = 1
+            while (w / (sample * 2) >= viewAreaSize.width || h / (sample * 2) >= viewAreaSize.height) {
+                sample *= 2
             }
-
-            val viewAreaMaxWidth = (viewAreaSize.width * ResizingState.MAX_SCALE).toInt()
-            val viewAreaMaxHeight = (viewAreaSize.height * ResizingState.MAX_SCALE).toInt() // Max possible image size
             options.inJustDecodeBounds = false
-            options.inSampleSize = calculateInSampleSize(imageWidth, imageHeight, viewAreaMaxWidth, viewAreaMaxHeight)
-
-            return BitmapFactory.decodeStream(stream, null, options)!!
+            options.inSampleSize = sample
+            options.inPreferredConfig = Bitmap.Config.RGB_565
+            BitmapFactory.decodeStream(stream, null, options)
+                ?: throw IOException("Cannot decode gallery image at page $index")
         }
-    }
-
-    /**
-     * Calculate scaling factor (as power of 2)
-     */
-    private fun calculateInSampleSize(imageWidth: Int, imageHeight: Int, viewAreaMaxWidth: Int, viewAreaMaxHeight: Int): Int {
-        var inSampleSize = 1
-        if (imageHeight > viewAreaMaxHeight || imageWidth > viewAreaMaxWidth) {
-            val halfHeight = imageHeight / 2
-            val halfWidth = imageWidth / 2
-
-            // Calculate the largest inSampleSize value that is a power of 2 and keeps both
-            // height and width larger than the requested height and width.
-            while (halfHeight / inSampleSize > viewAreaMaxHeight || (halfHeight / inSampleSize).toFloat() / viewAreaMaxHeight.toFloat() > 0.7f ||
-                halfWidth / inSampleSize > viewAreaMaxHeight || (halfWidth / inSampleSize).toFloat() / viewAreaMaxHeight.toFloat() > 0.7f) inSampleSize *= 2
-        }
-        return inSampleSize
     }
 }
